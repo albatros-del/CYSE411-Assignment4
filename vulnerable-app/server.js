@@ -30,18 +30,35 @@ app.use(cookieParser());
 app.use(express.urlencoded({ extended: false }));
 app.use(express.static(path.join(__dirname, 'public')));
 
+app.use((req, res, next) => {
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self'; " +
+    "img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+  );
+  next();
+});
 // ---- Tiny in-memory session store -----------------------------------------
 // sessions: sid -> { userId, username }
 const sessions = new Map();
 
 function startSession(res, user) {
   const sid = crypto.randomBytes(24).toString('hex');
-  sessions.set(sid, { userId: user.id, username: user.username });
+  
+  sessions.set(sid, {
+  userId: user.id,
+  username: user.username,
+  csrf: crypto.randomBytes(32).toString('hex')
+});
 
   // VULN [V2]/[V3]: the session cookie is missing HttpOnly, SameSite and Secure.
   //   - No HttpOnly  => document.cookie is readable by injected JS (helps XSS).
   //   - No SameSite  => the cookie rides along on cross-site requests (helps CSRF).
-  res.cookie('sid', sid, { path: '/' });
+  res.cookie('sid', sid, {
+  path: '/',
+  httpOnly: true,
+  sameSite: 'strict'
+});
 }
 
 app.use((req, res, next) => {
@@ -74,15 +91,15 @@ app.get('/search', (req, res) => {
   // The search term is concatenated straight into the SQL string. A crafted
   // `q` can break out of the string literal and UNION in data from other
   // tables (the query returns 3 columns: id, title, price).
-  const sql = `SELECT id, title, price FROM items WHERE title LIKE '%${q}%'`;
-  // =========================================================================
-
   let rows = [];
   try {
-    rows = db.prepare(sql).all();
+    rows = db
+      .prepare('SELECT id, title, price FROM items WHERE title LIKE ?')
+      .all('%' + q + '%');
   } catch (e) {
     rows = [];
   }
+
   res.send(V.renderSearch({ session: req.session, q, rows }));
 });
 
@@ -97,12 +114,11 @@ app.post('/login', (req, res) => {
   // ============================ VULN [V1] SQL Injection =====================
   // Both values are concatenated into the query, so an attacker can comment
   // out the password check or force the WHERE clause to always be true.
-  const sql = `SELECT * FROM users WHERE username = '${username}' AND password = '${password}'`;
-  // =========================================================================
-
   let user = null;
   try {
-    user = db.prepare(sql).get();
+    user = db
+      .prepare('SELECT * FROM users WHERE username = ? AND password = ?')
+      .get(username, password);
   } catch (e) {
     user = null;
   }
@@ -176,31 +192,49 @@ app.get('/wallet', (req, res) => {
   const transfers = db.prepare(
     'SELECT * FROM transfers WHERE from_user = ? OR to_user = ? ORDER BY id DESC LIMIT 20'
   ).all(me.username, me.username);
-  res.send(V.renderWallet({ session: req.session, me, transfers, flash: req.query.msg }));
+res.send(
+  V.renderWallet({
+    session: req.session,
+    me,
+    transfers,
+    flash: req.query.msg,
+    csrf: req.session.csrf
+  })
+);
 });
 
 app.post('/wallet/transfer', (req, res) => {
   const me = currentUser(req);
   if (!me) return res.redirect('/login');
 
-  // ============================ VULN [V3] CSRF =============================
-  // This state-changing action is authenticated purely by the session cookie.
-  // There is NO anti-CSRF token and the cookie is not SameSite, so any page
-  // on the internet can auto-submit this form using the victim's session.
+  const ok =
+    req.body._csrf &&
+    crypto.timingSafeEqual(
+      Buffer.from(req.body._csrf),
+      Buffer.from(req.session.csrf)
+    );
+
+  if (!ok) {
+    return res.status(403).send('CSRF token missing or invalid');
+  }
+
   const to = (req.body.to || '').trim();
   const amount = parseInt(req.body.amount, 10);
-  // =========================================================================
 
   if (!to || !Number.isInteger(amount) || amount <= 0) {
     return res.redirect('/wallet?msg=' + encodeURIComponent('Enter a valid recipient and amount.'));
   }
+
   const recipient = db.prepare('SELECT * FROM users WHERE username = ?').get(to);
+
   if (!recipient) {
     return res.redirect('/wallet?msg=' + encodeURIComponent('No such user: ' + to));
   }
+
   if (recipient.id === me.id) {
     return res.redirect('/wallet?msg=' + encodeURIComponent('You cannot send credits to yourself.'));
   }
+
   if (me.credits < amount) {
     return res.redirect('/wallet?msg=' + encodeURIComponent('Not enough credits.'));
   }
@@ -211,11 +245,14 @@ app.post('/wallet/transfer', (req, res) => {
     db.prepare('INSERT INTO transfers (from_user, to_user, amount) VALUES (?, ?, ?)')
       .run(me.username, recipient.username, amount);
   });
+
   tx();
 
-  res.redirect('/wallet?msg=' + encodeURIComponent(`Sent ${amount} credits to ${recipient.username}.`));
+  res.redirect(
+    '/wallet?msg=' +
+    encodeURIComponent(`Sent ${amount} credits to ${recipient.username}.`)
+  );
 });
-
 app.listen(PORT, () => {
   console.log(`CampusSwap (VULNERABLE build) running at http://localhost:${PORT}`);
   console.log('Run "npm run seed" first if you have not seeded the database.');
